@@ -5,7 +5,7 @@ macOS 的 Wi-Fi IPv4 配置工具，支持 macOS 13 及以上版本、Apple 芯�
 ## 安装与更新
 
 1. 从 [GitHub Releases](https://github.com/KingJinNan/MyWiFI/releases/latest) 下载最新的 `WangXu-版本号-macOS-universal.dmg`。
-2. 打开磁盘映像，将「网序」拖入「应用程序」，然后从「应用程序」打开。如果 macOS 拦截首次启动，请核对下载来源，再到「系统设置 → 隐私与安全性」选择「仍要打开」。此版本使用临时签名，尚未经过 Apple 公证。[Apple 安装说明](https://support.apple.com/zh-cn/102445)
+2. 打开磁盘映像，将「网序」拖入「应用程序」，然后从「应用程序」打开。未经 Apple 公证的版本（如 v0.2.0）首次启动时可能被 macOS 拦截，请核对下载来源，再到「系统设置 → 隐私与安全性」选择「仍要打开」。[Apple 安装说明](https://support.apple.com/zh-cn/102445)
 3. 网序默认自动检查更新，发现新版时会提示安装。应用菜单提供「检查更新…」「自动检查更新」和「自动下载并安装更新」，后者默认关闭，开启后可在退出时自动安装已下载的新版。
 
 ## 使用
@@ -38,5 +38,16 @@ make test
 ## 发布新版
 
 1. 提升 `macos/Info.plist` 中的发布版本 `CFBundleShortVersionString` 和构建编号 `CFBundleVersion`。后者必须比上一个正式版高。
-2. 用已安装两个 macOS 编译目标的 Rust 工具链运行 `make test release`。使用 Rustup 时，可以运行 `rustup target add aarch64-apple-darwin x86_64-apple-darwin`。发布目标会核对 Sparkle 下载包的 SHA-256，并使用本机钥匙串中账户名为 `KingJinNan.MyWiFI` 的原有更新密钥签署磁盘映像和更新清单。发布机需要保管这把密钥。
+2. 用已安装两个 macOS 编译目标的 Rust 工具链运行 `make release`，它会先跑完测试。使用 Rustup 时，可以运行 `rustup target add aarch64-apple-darwin x86_64-apple-darwin`。发布目标会核对 Sparkle 下载包的 SHA-256，并使用本机钥匙串中账户名为 `KingJinNan.MyWiFI` 的原有更新密钥签署磁盘映像和更新清单。发布机需要保管这把密钥。
 3. 在此版本对应的 GitHub Release 草稿中上传 `build/releases/v<版本>` 内的 DMG、`appcast.xml` 和 `SHA256SUMS.txt`，然后发布为最新正式版。网序始终通过最新正式版读取签名清单，再下载清单指向的具体版本。
+
+### Apple 公证
+
+在发布机的钥匙串中安装 `Developer ID Application` 签名身份，并在本机终端交互保存公证凭据。公证凭据也可使用 App Store Connect API 密钥配置。[创建分发证书](https://developer.apple.com/help/account/certificates/create-developer-id-certificates/) · [Apple 公证流程](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow)
+
+```sh
+xcrun notarytool store-credentials WangXu
+DEVELOPER_ID_APPLICATION='Developer ID Application: Name (TEAMID)' NOTARY_PROFILE=WangXu make release
+```
+
+脚本会先公证应用并把票据附加到应用本身，这样从磁盘映像拖出的副本离线也能通过 Gatekeeper；随后打包、签名并公证 DMG，再附加票据并用 Gatekeeper 校验。之后才生成 Sparkle 更新签名和 SHA-256。两次提交的详情分别保存在 `build/release-work/notarization-app-v<版本>.plist` 和 `notarization-dmg-v<版本>.plist`，其中的提交 ID 可用于查询 Apple 公证日志。

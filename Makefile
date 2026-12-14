@@ -10,6 +10,9 @@ SPARKLE_VERSION := 2.10.1
 SPARKLE := build/sparkle-$(SPARKLE_VERSION)
 SPARKLE_SHA256 := 1a856d2a9edb8e628de88121d7be04cf0e2167f8641650b78fca00b14244cf27
 RELEASE_CARGO_FLAGS ?=
+RELEASE_SWIFTC := xcrun swiftc -parse-as-library -O -wmo -import-objc-header macos/Bridge.h \
+	-F "$(SPARKLE)" -framework Sparkle -Xlinker -rpath -Xlinker @executable_path/../Frameworks \
+	$(NATIVE) macos/main.swift $(FRAMEWORKS)
 
 .PHONY: app test release
 
@@ -26,7 +29,7 @@ $(APP)/Contents/_CodeSignature/CodeResources: $(CORE) $(NATIVE) $(ICON) macos/Br
 	mkdir -p "$(APP)/Contents/MacOS" "$(APP)/Contents/Resources"
 	cp macos/Info.plist "$(APP)/Contents/Info.plist"
 	cp "$(ICON)" "$(APP)/Contents/Resources/AppIcon.icns"
-	$(SWIFTC) -O $(NATIVE) macos/main.swift $(LINK) -o "$(APP)/Contents/MacOS/MyWiFI"
+	$(SWIFTC) -O -wmo $(NATIVE) macos/main.swift $(LINK) -o "$(APP)/Contents/MacOS/MyWiFI"
 	codesign --force --sign - "$(APP)"
 
 build/NetworkTests: tests/NetworkTests.swift $(NATIVE) $(CORE) macos/Bridge.h Makefile
@@ -45,13 +48,10 @@ $(SPARKLE)/.ready:
 	tar -xJf "$(SPARKLE)/download.tar.xz" -C "$(SPARKLE)"
 	touch "$@"
 
-release: $(ICON) $(SPARKLE)/.ready
+# A release always runs the test suite first.
+release: test $(ICON) $(SPARKLE)/.ready
 	mkdir -p build/release-work
 	cargo $(RELEASE_CARGO_FLAGS) build --release --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
-	xcrun swiftc -parse-as-library -O -target arm64-apple-macosx13.0 -import-objc-header macos/Bridge.h \
-		-F "$(SPARKLE)" -framework Sparkle -Xlinker -rpath -Xlinker @executable_path/../Frameworks \
-		$(NATIVE) macos/main.swift target/aarch64-apple-darwin/release/libmywifi.a $(FRAMEWORKS) -o build/release-work/arm64
-	xcrun swiftc -parse-as-library -O -target x86_64-apple-macosx13.0 -import-objc-header macos/Bridge.h \
-		-F "$(SPARKLE)" -framework Sparkle -Xlinker -rpath -Xlinker @executable_path/../Frameworks \
-		$(NATIVE) macos/main.swift target/x86_64-apple-darwin/release/libmywifi.a $(FRAMEWORKS) -o build/release-work/x86_64
+	$(RELEASE_SWIFTC) -target arm64-apple-macosx13.0 target/aarch64-apple-darwin/release/libmywifi.a -o build/release-work/arm64
+	$(RELEASE_SWIFTC) -target x86_64-apple-macosx13.0 target/x86_64-apple-darwin/release/libmywifi.a -o build/release-work/x86_64
 	./scripts/package-release.sh "$(SPARKLE)"
