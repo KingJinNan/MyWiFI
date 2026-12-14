@@ -32,6 +32,12 @@ enum SurgeFeature: String, CaseIterable {
     }
 }
 
+/// A change the user asked Surge to make before its state is read back.
+enum SurgeChange: Equatable {
+    case mode(SurgeMode)
+    case feature(SurgeFeature, Bool)
+}
+
 struct SurgeClient {
     static let bundleIdentifier = "com.nssurge.surge-mac"
     static let stoppedMessage = "Surge 未启动，暂不可切换出站模式。"
@@ -55,6 +61,11 @@ struct SurgeClient {
     func set(_ mode: SurgeMode, for pid: pid_t) throws {
         guard runningPID() == pid else { throw WiFiError("Surge 已退出或重新启动，请刷新后再试。") }
         _ = try run(["mode", "set", mode.rawValue])
+    }
+
+    func setFeature(_ feature: SurgeFeature, _ enabled: Bool, for pid: pid_t) throws {
+        guard runningPID() == pid else { throw WiFiError("Surge 已退出或重新启动，请刷新后再试。") }
+        _ = try run(["feature", "set", feature.rawValue, enabled ? "on" : "off"])
     }
 
     func readFeatures() throws -> [SurgeFeature: Bool] {
@@ -88,7 +99,7 @@ private func runSurgeCLI(_ arguments: [String]) throws -> String {
         throw WiFiError("Surge 响应超时，请刷新后重试。")
     }
     guard result.status == 0 else {
-        throw WiFiError("Surge 命令执行失败。请确认 Surge 正在运行且支持模式切换。")
+        throw WiFiError("Surge 命令执行失败。请确认 Surge 正在运行且支持该操作。")
     }
     return result.output
 }

@@ -86,6 +86,14 @@ private final class FakeSurge {
             commands += 1
             if arguments == ["mode", "get"] { return "Mode: \(mode.rawValue)\n" }
             if arguments == ["feature", "list"] { return featureResponse }
+            if arguments.count == 4, arguments.prefix(2) == ["feature", "set"], ["on", "off"].contains(arguments[3]) {
+                if rejectChanges { throw WiFiError("Simulated change failure.") }
+                let state = arguments[3] == "on" ? "On" : "Off"
+                featureResponse = featureResponse.split(separator:"\n").map { line in
+                    line.trimmingCharacters(in:.whitespaces).hasPrefix(arguments[2] + ":") ? "\(arguments[2]): \(state)" : String(line)
+                }.joined(separator:"\n") + "\n"
+                return ""
+            }
             guard arguments.count == 3, arguments.prefix(2) == ["mode", "set"],
                   let requested = SurgeMode(rawValue: arguments[2]) else {
                 throw WiFiError("Unexpected Surge command.")
@@ -301,7 +309,7 @@ private func testWindow() async throws {
     try await waitForSurge()
     precondition(picker.selectedSegment == -1)
     badges.forEach(expectGray)
-    precondition(badges.allSatisfy { $0.toolTip == "已关闭" })
+    precondition(badges.allSatisfy { $0.isInteractive && $0.toolTip == "已关闭，点击开启" })
     precondition(labels.contains { $0.stringValue.contains("均已关闭。已配置「规则判定」") })
     picker.selectedSegment = 2
     click(picker)
@@ -316,8 +324,19 @@ private func testWindow() async throws {
     try await waitForSurge()
     let proxy = badges.first { $0.feature == .systemProxy }!
     let enhanced = badges.first { $0.feature == .enhancedMode }!
-    precondition(proxy.fillColor != .quaternaryLabelColor && proxy.toolTip == "已开启")
+    precondition(proxy.fillColor != .quaternaryLabelColor && proxy.toolTip == "已开启，点击关闭")
     expectGray(enhanced)
+
+    // Clicking a badge switches that Surge feature, then reads the real state back.
+    precondition(enhanced.accessibilityPerformPress())
+    precondition(!enhanced.isInteractive && !proxy.isInteractive && !picker.isEnabled)
+    precondition(labels.contains { $0.stringValue == "正在开启「增强模式」…" })
+    try await waitForSurge()
+    precondition(enhanced.enabled == true && enhanced.toolTip == "已开启，点击关闭")
+    precondition(proxy.accessibilityPerformPress())
+    try await waitForSurge()
+    precondition(proxy.enabled == false && enhanced.enabled == true)
+    precondition(labels.contains { $0.stringValue.hasPrefix("当前为「直接连接」") })
     for (index, expected) in SurgeMode.allCases.enumerated() {
         picker.selectedSegment = index
         click(picker)
@@ -331,11 +350,15 @@ private func testWindow() async throws {
     try await waitForSurge()
     precondition(picker.selectedSegment == 2)
     precondition(labels.contains { $0.stringValue.contains("切换未生效") })
+    precondition(proxy.accessibilityPerformPress())
+    try await waitForSurge()
+    precondition(proxy.enabled == false && labels.contains { $0.stringValue.hasPrefix("未能开启「系统代理」") })
     let previousCommands = fakeSurge.commandCount()
     fakeSurge.setProcess(nil)
     ui.reloadSurge()
     expectSurgeStopped()
     badges.forEach(expectGray)
+    precondition(badges.allSatisfy { !$0.isInteractive && !$0.accessibilityPerformPress() })
     precondition(fakeSurge.commandCount() == previousCommands)
     fakeSurge.setProcess(102)
     ui.reloadSurge()

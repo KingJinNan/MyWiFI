@@ -6,6 +6,17 @@ final class SurgeFeatureBadge: NSBox {
     private let caption: NSTextField
     private let dot = NSImageView()
     let feature: SurgeFeature
+    private(set) var enabled: Bool?
+    /// Called with the requested state when the user clicks an interactive badge.
+    var onToggle: ((SurgeFeature, Bool) -> Void)?
+    var isInteractive = false {
+        didSet {
+            guard isInteractive != oldValue else { return }
+            alphaValue = isInteractive ? 1 : 0.6
+            window?.invalidateCursorRects(for: self)
+            update(enabled)
+        }
+    }
 
     init(_ feature: SurgeFeature) {
         self.feature = feature
@@ -26,6 +37,13 @@ final class SurgeFeatureBadge: NSBox {
         content.addSubview(labelRow)
         dot.symbolConfiguration = .init(pointSize: 6, weight: .regular)
         caption.font = .systemFont(ofSize: 12, weight: .medium)
+        caption.setAccessibilityElement(false)
+        dot.setAccessibilityElement(false)
+        setAccessibilityElement(true)
+        setAccessibilityRole(.checkBox)
+        setAccessibilityLabel(feature.title)
+        addGestureRecognizer(NSClickGestureRecognizer(target: self, action: #selector(clicked)))
+        alphaValue = 0.6
         NSLayoutConstraint.activate([
             heightAnchor.constraint(equalToConstant: 20),
             widthAnchor.constraint(equalTo: labelRow.widthAnchor, constant: 18),
@@ -38,13 +56,27 @@ final class SurgeFeatureBadge: NSBox {
     required init?(coder: NSCoder) { nil }
 
     func update(_ enabled: Bool?) {
+        self.enabled = enabled
         let active = enabled == true
         fillColor = active ? .controlAccentColor.withAlphaComponent(0.14) : .quaternaryLabelColor
         caption.textColor = active ? .labelColor : .secondaryLabelColor
         dot.contentTintColor = active ? .controlAccentColor : .tertiaryLabelColor
         let state = enabled.map { $0 ? "已开启" : "已关闭" } ?? "状态未确认"
-        caption.setAccessibilityLabel("\(feature.title)，\(state)")
-        toolTip = state
+        setAccessibilityValue(enabled.map { $0 ? 1 : 0 })
+        setAccessibilityEnabled(isInteractive)
+        toolTip = isInteractive ? "\(state)，点击\(active ? "关闭" : "开启")" : state
+    }
+
+    @objc private func clicked() { _ = accessibilityPerformPress() }
+
+    override func accessibilityPerformPress() -> Bool {
+        guard isInteractive, let enabled else { return false }
+        onToggle?(feature, !enabled)
+        return true
+    }
+
+    override func resetCursorRects() {
+        if isInteractive { addCursorRect(bounds, cursor: .pointingHand) }
     }
 }
 
@@ -315,6 +347,9 @@ final class WiFiWindow: NSObject, NSTextFieldDelegate {
         surgePicker.isEnabled = false
         surgeStatus.font = .systemFont(ofSize: 12)
         surgeStatus.textColor = .secondaryLabelColor
+        for badge in surgeBadges {
+            badge.onToggle = { [weak self] feature, enabled in self?.changeSurgeFeature(feature, enabled) }
+        }
         let features = row(surgeBadges + [NSView()])
         return card([row([symbol("arrow.triangle.branch", color: .systemIndigo),
                           heading("Surge 出站模式", 16), NSView()]), surgePicker, features, surgeStatus])
@@ -535,10 +570,15 @@ final class WiFiWindow: NSObject, NSTextFieldDelegate {
             return
         }
         clearDetection()
-        reloadSurge(requested)
+        reloadSurge(.mode(requested))
     }
 
-    func reloadSurge(_ requested: SurgeMode? = nil) {
+    private func changeSurgeFeature(_ feature: SurgeFeature, _ enabled: Bool) {
+        clearDetection()
+        reloadSurge(.feature(feature, enabled))
+    }
+
+    func reloadSurge(_ change: SurgeChange? = nil) {
         guard let pid = surge.runningPID() else {
             surgeMode = nil
             surgeTrafficActive = false
@@ -546,17 +586,32 @@ final class WiFiWindow: NSObject, NSTextFieldDelegate {
             surgePicker.isEnabled = false
             surgeStatus.stringValue = SurgeClient.stoppedMessage
             surgeStatus.toolTip = nil
-            for badge in surgeBadges { badge.update(nil) }
+            for badge in surgeBadges {
+                badge.isInteractive = false
+                badge.update(nil)
+            }
             return
         }
         guard !surgeBusy else { return }
         surgeBusy = true
         surgePicker.selectedSegment = -1
         surgePicker.isEnabled = false
-        surgeStatus.stringValue = requested == nil ? "正在读取 Surge 模式…" : "正在切换 Surge 模式…"
+        for badge in surgeBadges { badge.isInteractive = false }
+        switch change {
+        case nil: surgeStatus.stringValue = "正在读取 Surge 模式…"
+        case .mode: surgeStatus.stringValue = "正在切换 Surge 模式…"
+        case .feature(let feature, let enabled):
+            surgeStatus.stringValue = "正在\(enabled ? "开启" : "关闭")「\(feature.title)」…"
+        }
         let client = surge
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let update = Result { if let requested { try client.set(requested, for: pid) } }
+            let update = Result {
+                switch change {
+                case .mode(let mode): try client.set(mode, for: pid)
+                case .feature(let feature, let enabled): try client.setFeature(feature, enabled, for: pid)
+                case nil: break
+                }
+            }
             let actual = Result { try client.read() }
             let features = (try? client.readFeatures()) ?? [:]
             DispatchQueue.main.async { [weak self] in
@@ -566,7 +621,10 @@ final class WiFiWindow: NSObject, NSTextFieldDelegate {
                     reloadSurge()
                     return
                 }
-                for badge in surgeBadges { badge.update(features[badge.feature]) }
+                for badge in surgeBadges {
+                    badge.isInteractive = features[badge.feature] != nil
+                    badge.update(features[badge.feature])
+                }
                 surgeTrafficActive = features.values.contains(true)
                 surgeStatus.toolTip = nil
                 if case .failure(let error) = update { surgeStatus.toolTip = error.localizedDescription }
@@ -575,8 +633,12 @@ final class WiFiWindow: NSObject, NSTextFieldDelegate {
                     ? surgeMode.flatMap { SurgeMode.allCases.firstIndex(of: $0) } ?? -1
                     : -1
                 surgePicker.isEnabled = surgeMode != nil
-                if let mode = surgeMode {
-                    if let requested, requested != mode {
+                if case .feature(let feature, let enabled) = change, features[feature] != enabled {
+                    var text = "未能\(enabled ? "开启" : "关闭")「\(feature.title)」。"
+                    if case .failure(let error) = update { text += error.localizedDescription }
+                    surgeStatus.stringValue = text
+                } else if let mode = surgeMode {
+                    if case .mode(let requested) = change, requested != mode {
                         surgeStatus.stringValue = "切换未生效。当前仍为「\(mode.title)」。"
                     } else if surgeTrafficActive {
                         surgeStatus.stringValue = "当前为「\(mode.title)」。\(mode.description)"
