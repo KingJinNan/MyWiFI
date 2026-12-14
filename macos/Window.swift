@@ -91,6 +91,7 @@ final class WiFiWindow: NSObject, NSTextFieldDelegate {
     private var isAuto = false
     private var busy = false
     private var detection: Task<Void, Never>?
+    private var lastReload: TimeInterval = 0
     private var dirty: Bool { values != initial }
 
     init(defaults: UserDefaults = .standard, read: @escaping () throws -> NetworkState = readNetwork,
@@ -110,6 +111,7 @@ final class WiFiWindow: NSObject, NSTextFieldDelegate {
         initial = values
         refresh(keepEdits: false)
         reloadSurge()
+        lastReload = ProcessInfo.processInfo.systemUptime
         window.contentView?.layoutSubtreeIfNeeded()
         let available = (window.screen ?? NSScreen.main)?.visibleFrame.height ?? window.frame.height
         let chromeHeight = window.frame.height - window.contentLayoutRect.height
@@ -472,7 +474,18 @@ final class WiFiWindow: NSObject, NSTextFieldDelegate {
     @objc func refreshClicked() {
         if refresh() { reveal(networkDetails) }
         reloadSurge()
+        lastReload = ProcessInfo.processInfo.systemUptime
         automaticAudio.sync()
+    }
+
+    /// Re-reads Wi-Fi and Surge when the app comes back to the front, skipping
+    /// bursts of activations so quick window switching does not spawn surge-cli each time.
+    func reloadIfStale(after interval: TimeInterval = 2) {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastReload >= interval else { return }
+        lastReload = now
+        refresh()
+        reloadSurge()
     }
 
     private func updateAudioControls() {

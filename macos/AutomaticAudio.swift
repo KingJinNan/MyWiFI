@@ -49,8 +49,14 @@ final class LidObservation {
     }
 }
 
+/// Returns nil on Macs without an internal battery, where the condition can never apply.
 func readOnBattery() -> Bool? {
     guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+          let sources = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef],
+          sources.contains(where: { source in
+              let description = IOPSGetPowerSourceDescription(info, source)?.takeUnretainedValue() as? [String: Any]
+              return description?[kIOPSTypeKey] as? String == kIOPSInternalBatteryType
+          }),
           let type = IOPSGetProvidingPowerSourceType(info)?.takeUnretainedValue() as String? else { return nil }
     switch type {
     case kIOPMBatteryPowerKey: return true
@@ -131,6 +137,14 @@ enum BuiltInSpeakerMute {
         }
     }
 
+    static func isMuted() -> Bool? {
+        guard let device = device(),
+              let value = property(device, kAudioDevicePropertyMute, scope: kAudioObjectPropertyScopeOutput).first else {
+            return nil
+        }
+        return value != 0
+    }
+
     static func setMuted(_ muted: Bool) throws {
         guard let device = device() else { throw WiFiError(unavailable) }
         var address = muteAddress
@@ -158,13 +172,19 @@ final class AutomaticAudio {
         let observe: @MainActor (@escaping @MainActor (Bool) -> Void) throws -> AnyObject
     }
 
+    // Persisted so a relaunch after a crash or forced quit still restores the speaker.
+    private static let appliedKey = "automaticMuteApplied"
+    private static let restoreKey = "automaticMuteRestoresMuted"
+
     private let defaults: UserDefaults
     private let sources: [Trigger: Source]
+    private let readMuted: () -> Bool?
     private let writeMuted: (Bool) throws -> Void
     private var observations: [Trigger: AnyObject] = [:]
     private var active: Set<Trigger> = []
     private var listenerIssues: [Trigger: String] = [:]
-    private var appliedMute = false
+    private var appliedMute: Bool
+    private var restoresMuted: Bool
     private(set) var outputIssue: String?
     var onUpdate: (() -> Void)?
 
@@ -173,13 +193,19 @@ final class AutomaticAudio {
     init(defaults: UserDefaults = .standard, sources: [Trigger: Source] = [
         .lid: Source(read: readLidClosed, observe: { try LidObservation.start($0) }),
         .battery: Source(read: readOnBattery, observe: { try PowerObservation.start($0) }),
-    ], writeMuted: @escaping (Bool) throws -> Void = BuiltInSpeakerMute.setMuted) {
+    ], readMuted: @escaping () -> Bool? = BuiltInSpeakerMute.isMuted,
+         writeMuted: @escaping (Bool) throws -> Void = BuiltInSpeakerMute.setMuted) {
         self.defaults = defaults
         self.sources = sources
+        self.readMuted = readMuted
         self.writeMuted = writeMuted
+        appliedMute = defaults.bool(forKey: Self.appliedKey)
+        restoresMuted = defaults.bool(forKey: Self.restoreKey)
         for trigger in Trigger.allCases where defaults.bool(forKey: trigger.preference) {
-            setEnabled(true, for: trigger)
+            startObserving(trigger)
         }
+        // One sync after every listener is up, so a restored mute is not briefly released.
+        sync()
     }
 
     func isEnabled(_ trigger: Trigger) -> Bool { observations[trigger] != nil }
@@ -187,22 +213,14 @@ final class AutomaticAudio {
     func listenerIssue(_ trigger: Trigger) -> String? { listenerIssues[trigger] }
 
     func setEnabled(_ enabled: Bool, for trigger: Trigger) {
-        guard let source = sources[trigger], enabled != isEnabled(trigger) else { return }
-        listenerIssues[trigger] = nil
+        guard sources[trigger] != nil, enabled != isEnabled(trigger) else { return }
         if enabled {
-            do {
-                guard source.read() != nil else { throw WiFiError("无法读取系统状态。") }
-                observations[trigger] = try source.observe { [weak self] active in
-                    guard let self, isEnabled(trigger) else { return }
-                    setActive(active, for: trigger)
-                    apply()
-                }
-            } catch {
-                listenerIssues[trigger] = error.localizedDescription
+            guard startObserving(trigger) else {
                 onUpdate?()
                 return
             }
         } else {
+            listenerIssues[trigger] = nil
             observations[trigger] = nil
             active.remove(trigger)
         }
@@ -210,10 +228,35 @@ final class AutomaticAudio {
         sync()
     }
 
+    @discardableResult
+    private func startObserving(_ trigger: Trigger) -> Bool {
+        guard let source = sources[trigger] else { return false }
+        listenerIssues[trigger] = nil
+        do {
+            guard source.read() != nil else { throw WiFiError("无法读取系统状态。") }
+            observations[trigger] = try source.observe { [weak self] active in
+                guard let self, isEnabled(trigger) else { return }
+                setActive(active, for: trigger)
+                apply()
+            }
+            return true
+        } catch {
+            listenerIssues[trigger] = error.localizedDescription
+            return false
+        }
+    }
+
     func sync() {
         for trigger in observations.keys {
             if let current = status(trigger) { setActive(current, for: trigger) }
         }
+        apply()
+    }
+
+    /// Stops listening and hands the speaker back in the state it had before automatic mute.
+    func stop() {
+        observations.removeAll()
+        active.removeAll()
         apply()
     }
 
@@ -226,8 +269,17 @@ final class AutomaticAudio {
         outputIssue = nil
         if shouldMute != appliedMute {
             do {
-                try writeMuted(shouldMute)
+                if shouldMute {
+                    // Remember a mute the user set themselves, so releasing ours keeps it.
+                    let wasMuted = readMuted() == true
+                    if !wasMuted { try writeMuted(true) }
+                    restoresMuted = wasMuted
+                } else if !restoresMuted {
+                    try writeMuted(false)
+                }
                 appliedMute = shouldMute
+                defaults.set(appliedMute, forKey: Self.appliedKey)
+                defaults.set(restoresMuted, forKey: Self.restoreKey)
             } catch {
                 outputIssue = error.localizedDescription
             }

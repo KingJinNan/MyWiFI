@@ -84,9 +84,28 @@ private func runSurgeCLI(_ arguments: [String]) throws -> String {
         throw WiFiError("找不到 Surge CLI。请确认已安装支持出站模式命令的 Surge Mac。")
     }
 
+    guard let result = try runProcess(executable, arguments, timeout: 5) else {
+        throw WiFiError("Surge 响应超时，请刷新后重试。")
+    }
+    guard result.status == 0 else {
+        throw WiFiError("Surge 命令执行失败。请确认 Surge 正在运行且支持模式切换。")
+    }
+    return result.output
+}
+
+private final class OutputBuffer: @unchecked Sendable {
+    var data = Data()
+}
+
+/// Runs a command and returns its exit status and standard output, or nil after the timeout.
+/// Output is drained while the command runs, so a full pipe buffer cannot stall it.
+func runProcess(_ executable: URL, _ arguments: [String],
+                timeout: TimeInterval) throws -> (status: Int32, output: String)? {
     let process = Process()
     let output = Pipe()
     let finished = DispatchSemaphore(value: 0)
+    let drained = DispatchSemaphore(value: 0)
+    let buffer = OutputBuffer()
     process.executableURL = executable
     process.arguments = arguments
     process.standardInput = FileHandle.nullDevice
@@ -94,12 +113,16 @@ private func runSurgeCLI(_ arguments: [String]) throws -> String {
     process.standardError = FileHandle.nullDevice
     process.terminationHandler = { _ in finished.signal() }
     try process.run()
-    if finished.wait(timeout: .now() + 5) == .timedOut {
+    let reader = output.fileHandleForReading
+    DispatchQueue.global(qos: .userInitiated).async {
+        buffer.data = reader.readDataToEndOfFile()
+        drained.signal()
+    }
+    guard finished.wait(timeout: .now() + timeout) == .success else {
         if process.isRunning { process.terminate() }
-        throw WiFiError("Surge 响应超时，请刷新后重试。")
+        return nil
     }
-    guard process.terminationStatus == 0 else {
-        throw WiFiError("Surge 命令执行失败。请确认 Surge 正在运行且支持模式切换。")
-    }
-    return String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+    // A child process could keep the pipe open after the command exits; don't wait on it forever.
+    guard drained.wait(timeout: .now() + 1) == .success else { return nil }
+    return (process.terminationStatus, String(decoding: buffer.data, as: UTF8.self))
 }

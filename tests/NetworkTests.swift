@@ -115,6 +115,17 @@ private func testSpeakerSelection() {
                                                         selected:internalSpeaker, hasJack:true))
 }
 
+private func testProcessOutput() throws {
+    let shell = URL(fileURLWithPath:"/bin/sh")
+    // More than a pipe buffer (64 KiB) of output must not stall the command.
+    let large = try runProcess(shell, ["-c", "head -c 200000 /dev/zero | tr '\\0' a"], timeout:5)
+    precondition(large?.status == 0 && large?.output.count == 200_000)
+    let failed = try runProcess(shell, ["-c", "exit 3"], timeout:5)
+    precondition(failed?.status == 3)
+    let stalled = try runProcess(shell, ["-c", "sleep 5"], timeout:0.2)
+    precondition(stalled == nil)
+}
+
 @MainActor
 private func testAutomaticAudio() {
     let suite = "mywifi.audio.tests." + UUID().uuidString
@@ -123,6 +134,7 @@ private func testAutomaticAudio() {
     var closed = false
     var onBattery = false
     var mutedUpdates: [Bool] = []
+    var speakerMuted = false
     var onLidChanged: (@MainActor (Bool) -> Void)?
     var onPowerChanged: (@MainActor (Bool) -> Void)?
     var outputSupported = true
@@ -136,9 +148,10 @@ private func testAutomaticAudio() {
                 onPowerChanged = callback
                 return NSObject()
             })
-        ], writeMuted:{ muted in
+        ], readMuted:{ speakerMuted }, writeMuted:{ muted in
             guard outputSupported else { throw WiFiError(BuiltInSpeakerMute.unavailable) }
             mutedUpdates.append(muted)
+            speakerMuted = muted
         })
     }
 
@@ -167,12 +180,39 @@ private func testAutomaticAudio() {
     onPowerChanged?(true)
     precondition(mutedUpdates == [true, false, true])
 
+    // A relaunch keeps the mute it already applied instead of writing it again.
     let relaunched = makeController()
     precondition(relaunched.isEnabled(.battery) && !relaunched.isEnabled(.lid))
-    precondition(mutedUpdates == [true, false, true, true])
+    precondition(mutedUpdates == [true, false, true])
     relaunched.setEnabled(false, for:.battery)
-    precondition(mutedUpdates == [true, false, true, true, false])
+    precondition(mutedUpdates == [true, false, true, false])
     precondition(!makeController().isMonitoring)
+
+    // A mute the user set before the rule triggered survives the rule clearing.
+    let manual = makeController()
+    speakerMuted = true
+    manual.setEnabled(true, for:.lid)
+    closed = true
+    onLidChanged?(true)
+    closed = false
+    onLidChanged?(false)
+    precondition(speakerMuted && mutedUpdates == [true, false, true, false])
+
+    // Quitting hands back the speaker as it was before automatic mute.
+    speakerMuted = false
+    closed = true
+    onLidChanged?(true)
+    manual.stop()
+    precondition(!speakerMuted && !manual.isMonitoring && manual.isEnabled(.lid) == false)
+    precondition(mutedUpdates == [true, false, true, false, true, false])
+
+    // After a forced quit while muted, the next launch releases the leftover mute.
+    _ = makeController()
+    precondition(speakerMuted)
+    closed = false
+    let recovered = makeController()
+    precondition(!speakerMuted && recovered.isEnabled(.lid))
+    precondition(mutedUpdates == [true, false, true, false, true, false, true, false])
 }
 
 @MainActor
@@ -425,9 +465,10 @@ struct NetworkTests {
         testTransactionFailures()
         try testReports()
         testSpeakerSelection()
+        try testProcessOutput()
         testAutomaticAudio()
         try await testWindow()
-        print("PASS: network changes, rollback, IP reports, speaker isolation, automatic mute and native window workflow")
+        print("PASS: network changes, rollback, IP reports, speaker isolation, process output, automatic mute and native window workflow")
         if CommandLine.arguments.contains("--live-read") {
             let state = try readNetwork()
             let view = try state.inspect(saved:nil)

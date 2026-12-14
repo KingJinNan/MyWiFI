@@ -100,9 +100,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
-        controller?.refresh()
-        controller?.reloadSurge()
+        controller?.reloadIfStale()
         automaticAudio.sync()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        automaticAudio.stop()
     }
     func windowShouldClose(_ sender: NSWindow) -> Bool { controller?.mayClose() ?? true }
     func windowWillClose(_ notification: Notification) { controller = nil }
